@@ -23,13 +23,13 @@ def load_finetuned_model(model_dir: str):
     """Load the fine-tuned model and tokenizer."""
     from transformers import AutoTokenizer
     from extract_musicgen_lm import load_adapted_model
-    
+
     model_path = Path(model_dir)
-    
+
     # Load config
     with open(model_path / "config.json") as f:
         config = json.load(f)
-    
+
     # Load tokenizer
     tokenizer_path = model_path / "tokenizer"
     if tokenizer_path.exists():
@@ -37,29 +37,75 @@ def load_finetuned_model(model_dir: str):
     else:
         # Fallback to default
         tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-hf")
-    
+
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    
+
     # Load model
     # We need to reconstruct from the base architecture
     from audiocraft.models import MusicGen
     from extract_musicgen_lm import TextAdaptedMusicLM
     import torch.nn as nn
-    
+
     print("Loading model architecture...")
     musicgen = MusicGen.get_pretrained('facebook/musicgen-small', device='cpu')
-    
+
     model = TextAdaptedMusicLM(
         musicgen_lm=musicgen.lm,
         text_vocab_size=config["vocab_size"],
     )
-    
+
     # Load fine-tuned weights
     print("Loading fine-tuned weights...")
     state_dict = torch.load(model_path / "model.pt", map_location="cpu")
     model.load_state_dict(state_dict)
-    
+
+    return model, tokenizer, config
+
+
+def load_from_checkpoint(checkpoint_dir: str, base_model_dir: str = "./musicgen_text_adapted"):
+    """Load model from a training checkpoint."""
+    from transformers import AutoTokenizer
+    from audiocraft.models import MusicGen
+    from extract_musicgen_lm import TextAdaptedMusicLM
+
+    checkpoint_path = Path(checkpoint_dir) / "checkpoint.pt"
+    base_path = Path(base_model_dir)
+
+    # Load config from base model
+    with open(base_path / "config.json") as f:
+        config = json.load(f)
+
+    # Load tokenizer (check checkpoint dir first, then base dir, then fallback)
+    tokenizer_path = Path(checkpoint_dir).parent / "tokenizer"
+    if not tokenizer_path.exists():
+        tokenizer_path = base_path / "tokenizer"
+
+    if tokenizer_path.exists():
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained("gpt2")
+
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # Build model
+    print("Loading model architecture...")
+    musicgen = MusicGen.get_pretrained('facebook/musicgen-small', device='cpu')
+    model = TextAdaptedMusicLM(
+        musicgen_lm=musicgen.lm,
+        text_vocab_size=len(tokenizer),
+    )
+
+    # Load checkpoint weights
+    print(f"Loading checkpoint from {checkpoint_path}...")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    model.load_state_dict(checkpoint["model_state_dict"])
+
+    # Add checkpoint info to config
+    config["checkpoint_step"] = checkpoint.get("global_step", "unknown")
+    config["checkpoint_epoch"] = checkpoint.get("epoch", "unknown")
+
     return model, tokenizer, config
 
 
@@ -282,9 +328,13 @@ def compare_with_baseline(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate text with fine-tuned MusicGen")
-    
+
     parser.add_argument("--model_dir", type=str, default="./musicgen_text_finetuned",
                         help="Path to fine-tuned model")
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="Path to checkpoint directory (e.g., ./musicgen_text_finetuned/checkpoint-500)")
+    parser.add_argument("--base_model_dir", type=str, default="./musicgen_text_adapted",
+                        help="Path to base adapted model (used with --checkpoint)")
     parser.add_argument("--prompt", type=str, default=None,
                         help="Text prompt for generation")
     parser.add_argument("--max_tokens", type=int, default=100,
@@ -304,6 +354,12 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
+    # Determine which loader to use
+    if args.checkpoint:
+        load_fn = lambda: load_from_checkpoint(args.checkpoint, args.base_model_dir)
+    else:
+        load_fn = lambda: load_finetuned_model(args.model_dir)
+
     if args.compare:
         compare_with_baseline(args.model_dir)
     elif args.interactive:
@@ -314,16 +370,41 @@ if __name__ == "__main__":
             top_k=args.top_k,
             top_p=args.top_p,
         )
-    elif args.prompt:
-        generate(
-            model_dir=args.model_dir,
-            prompt=args.prompt,
-            max_new_tokens=args.max_tokens,
-            temperature=args.temperature,
-            top_k=args.top_k,
-            top_p=args.top_p,
-            num_samples=args.num_samples,
-        )
+    elif args.prompt or args.checkpoint:
+        # Direct generation with checkpoint or prompt
+        prompt = args.prompt or "The meaning of"
+        print(f"Using device: {DEVICE}")
+
+        model, tokenizer, config = load_fn()
+        model = model.to(DEVICE)
+        model.eval()
+
+        print(f"\nModel: {config.get('source', 'unknown')}")
+        if 'checkpoint_step' in config:
+            print(f"Checkpoint: step {config['checkpoint_step']}, epoch {config['checkpoint_epoch']}")
+        print(f"Vocab size: {config['vocab_size']}")
+        print(f"\nPrompt: {prompt}")
+        print("-" * 50)
+
+        inputs = tokenizer(prompt, return_tensors="pt")
+        input_ids = inputs["input_ids"].to(DEVICE)
+
+        for i in range(args.num_samples):
+            with torch.no_grad():
+                output_ids = model.generate(
+                    input_ids,
+                    max_new_tokens=args.max_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    top_p=args.top_p,
+                    eos_token_id=tokenizer.eos_token_id,
+                )
+            generated_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+            if args.num_samples > 1:
+                print(f"\n--- Sample {i+1} ---")
+            print(generated_text)
+
+        print("-" * 50)
     else:
         # Default demo
         generate(
